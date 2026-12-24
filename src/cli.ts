@@ -25,6 +25,7 @@ import { renderFinance, type FinanceEnv } from "./lib/show/finance";
 import { renderPeople } from "./lib/show/people";
 import { emptyHr, readStore, type Store } from "./lib/store/store";
 import { runSync } from "./lib/sync/runSync";
+import { startSageOAuthServer } from "./data/canonical/sage/oauthServer";
 
 loadDotEnv();
 
@@ -245,6 +246,9 @@ async function main(argv: string[]): Promise<boolean> {
       return ask(rest.join(" "));
     case "check":
       return check(rest[0]);
+    case "oauth":
+  await startSageOAuthServer();
+  return true;
     default:
       console.error(USAGE);
       return false;

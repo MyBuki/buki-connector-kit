@@ -15,7 +15,8 @@
     "ask": "tsx src/cli.ts ask",
     "check": "tsx src/cli.ts check",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "oauth": "tsx src/cli.ts oauth"
   },
   "devDependencies": {
     "@types/node": "^22",

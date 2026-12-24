@@ -109,6 +109,61 @@ export function spendOnAccountIn(invoices: Invoice[], accounts: LedgerAccount[],
   return spendByAccountIn(invoices, accounts, ym).filter((row) => row.name.toLowerCase().includes(wanted));
 }
 
+/**
+ * Purchase invoice expenses plus direct bank payments posted
+ * to expense ledger accounts in the given month.
+ *
+ * Note: Do not include supplier-payment transactions that settle
+ * these invoices, or expenses may be counted twice.
+ */
+export function spendIncludingPaymentsIn(
+  invoices: Invoice[],
+  transactions: BankTransaction[],
+  accounts: LedgerAccount[],
+  ym: string,
+): SpendByAccount[] {
+  const byId = new Map(accounts.map((account) => [account.id, account]));
+  const out = new Map<string, SpendByAccount>();
+
+  // First: include purchase invoice expense lines.
+  for (const row of spendByAccountIn(invoices, accounts, ym)) {
+    out.set(row.accountId, {
+      ...row,
+      total: new Map(row.total),
+    });
+  }
+
+  // Then: include direct payments posted to expense accounts.
+  for (const txn of transactions) {
+    if (
+      !txn.date.startsWith(ym) ||
+      txn.amount >= 0 ||
+      !txn.accountId
+    ) {
+      continue;
+    }
+
+    const account = byId.get(txn.accountId);
+    if (!account || account.type !== "expense") continue;
+
+    const row = out.get(txn.accountId) ?? {
+      accountId: txn.accountId,
+      name: account.name,
+      total: new Map<string, number>(),
+      lines: 0,
+    };
+
+    add(row.total, txn.currency, Math.abs(txn.amount));
+    row.lines += 1;
+    out.set(txn.accountId, row);
+  }
+
+  return [...out.values()].sort(
+    (a, b) => sumAll(b.total) - sumAll(a.total),
+  );
+}
+
+
 export interface CustomerFigure {
   partyId: string;
   name: string; // the party's name, or "customer not on file"

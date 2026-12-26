@@ -61,7 +61,15 @@ export const NO_FINANCE_SOURCE = "No finance source connected yet. Set FINANCE_S
 export function answerBrief(question: string, store: Store, now: Date = new Date()): BriefAnswer {
   const q = question.trim().toLowerCase().replace(/[?.!]+$/, "").replace(/\s+/g, " ");
   const hrCited: Citation = { source: store.hr.source, syncedAt: store.hr.syncedAt, records: store.hr.employees.length };
-  if (!q) return { answer: CANNOT_ANSWER, figures: [], cited: hrCited };
+  const noSourceCitation: Citation = {
+  source: null,
+  syncedAt: null,
+  records: 0,
+};
+
+if (!q) {
+  return { answer: CANNOT_ANSWER, figures: [], cited: noSourceCitation };
+}
 
   for (const rule of FINANCE_RULES) {
     const m = q.match(rule.pattern);
@@ -83,7 +91,11 @@ export function answerBrief(question: string, store: Store, now: Date = new Date
     return rule.answer(m, { people: store.hr.employees, now, cited: hrCited, sourceLabel: SOURCE_LABEL[store.hr.source] });
   }
 
-  return { answer: CANNOT_ANSWER, figures: [], cited: hrCited };
+  return {
+  answer: CANNOT_ANSWER,
+  figures: [],
+  cited: noSourceCitation,
+};
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +435,7 @@ const FINANCE_RULES: Rule<FinCtx>[] = [
   },
 },
 {
-  pattern: /^(?:overdue invoices|what is overdue|what's overdue|overdue receivables|which invoices are overdue)$/,
+  pattern: /^(?:(?:show|list|find)\s+)?(?:overdue invoices|what is overdue|what's overdue|overdue receivables|which invoices are overdue)$/,
   answer: (_m, ctx) => {
     if (!ctx.fin.invoices.length) {
       return {
@@ -508,23 +520,59 @@ const rows = spendIncludingPaymentsIn(
       };
     },
   },
-  {
-    pattern: /^(?:(?:who are )?(?:our )?biggest customers|top customers|largest customers|(?:who are )?(?:our )?top (?:five|5) customers)$/,
-    answer: (_m, ctx) => {
-      if (!ctx.fin.invoices.length) {
-        return { answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no customer ranking to give.`, figures: [], cited: ctx.cited };
-      }
-      const top = biggestCustomers(ctx.fin.invoices, ctx.fin.parties, 5);
-      if (!top.length) return { answer: `No sales invoices are on file, by ${cite(ctx)}.`, figures: [], cited: ctx.cited };
-      const owing = topCustomersByOutstanding(ctx.fin.invoices, ctx.fin.parties, 5);
-      const owingNote = owing.length ? ` Most outstanding: ${owing.map((c) => `${c.name} ${moneyList(c.outstanding)}`).join("; ")}.` : "";
+{
+  pattern: /^(?:(?:(?:who are )?(?:our )?(?:biggest|largest) customers)|top customers|(?:who are )?(?:our )?top (five|5|three|3) customers|show (?:the )?top (five|5|three|3) customers)$/,
+  answer: (m, ctx) => {
+    if (!ctx.fin.invoices.length) {
       return {
-        answer: `By sales invoiced on file: ${top.map((c, i) => `${i + 1}. ${c.name} ${moneyList(c.invoiced)}`).join("; ")}. By ${cite(ctx)}.${owingNote}`,
-        figures: top.flatMap((c) => moneyFigures(c.name, c.invoiced)),
+        answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no customer ranking to give.`,
+        figures: [],
         cited: ctx.cited,
       };
-    },
+    }
+
+    const requested = m[1] ?? m[2];
+    const limit = requested
+      ? Number(requested === "five" ? 5 : requested === "three" ? 3 : requested)
+      : 5;
+
+    const top = biggestCustomers(ctx.fin.invoices, ctx.fin.parties, limit);
+
+    if (!top.length) {
+      return {
+        answer: `No sales invoices are on file, by ${cite(ctx)}.`,
+        figures: [],
+        cited: ctx.cited,
+      };
+    }
+
+    const owing = topCustomersByOutstanding(
+      ctx.fin.invoices,
+      ctx.fin.parties,
+      limit,
+    );
+
+    const owingNote = owing.length
+      ? ` Most outstanding: ${owing.map((c) => `${c.name} ${moneyList(c.outstanding)}`).join("; ")}.`
+      : "";
+
+    return {
+      answer: `By sales invoiced on file: ${top
+        .map((c, i) => `${i + 1}. ${c.name} ${moneyList(c.invoiced)}`)
+        .join("; ")}. By ${cite(ctx)}.${owingNote}`,
+      figures: top.flatMap((c) => moneyFigures(c.name, c.invoiced)),
+      cited: ctx.cited,
+    };
   },
+},
+{
+  pattern: /^(?:how much did we spend on|spend on|spending on) (.+)$/,
+  answer: (m, ctx) => ({
+    answer: `Please specify a time period for "${m[1]}". For example: "How much did we spend on ${m[1]} last month?"`,
+    figures: [],
+    cited: ctx.cited,
+  }),
+},
 ];
 
 export type { HrStore };

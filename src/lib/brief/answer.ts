@@ -61,7 +61,15 @@ export const NO_FINANCE_SOURCE = "No finance source connected yet. Set FINANCE_S
 export function answerBrief(question: string, store: Store, now: Date = new Date()): BriefAnswer {
   const q = question.trim().toLowerCase().replace(/[?.!]+$/, "").replace(/\s+/g, " ");
   const hrCited: Citation = { source: store.hr.source, syncedAt: store.hr.syncedAt, records: store.hr.employees.length };
-  if (!q) return { answer: CANNOT_ANSWER, figures: [], cited: hrCited };
+  const noSourceCitation: Citation = {
+  source: null,
+  syncedAt: null,
+  records: 0,
+};
+
+if (!q) {
+  return { answer: CANNOT_ANSWER, figures: [], cited: noSourceCitation };
+}
 
   for (const rule of FINANCE_RULES) {
     const m = q.match(rule.pattern);
@@ -83,7 +91,11 @@ export function answerBrief(question: string, store: Store, now: Date = new Date
     return rule.answer(m, { people: store.hr.employees, now, cited: hrCited, sourceLabel: SOURCE_LABEL[store.hr.source] });
   }
 
-  return { answer: CANNOT_ANSWER, figures: [], cited: hrCited };
+  return {
+  answer: CANNOT_ANSWER,
+  figures: [],
+  cited: noSourceCitation,
+};
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +137,58 @@ const moneyList = (money: Money): string => [...money].map(([ccy, amount]) => fm
 const moneyFigures = (label: string, money: Money): Figure[] => [...money].map(([ccy, amount]) => ({ label: money.size > 1 ? `${label} (${ccy})` : label, value: fmtMoney(amount, ccy) }));
 
 const notConverted = (money: Money): string => (money.size > 1 ? " (more than one currency on file, not converted)" : "");
+
+/**
+ * Combines purchase-invoice expense lines with direct bank expense payments.
+ * Do not also feed supplier-payment transactions that settle these invoices,
+ * or the same expense could be counted twice.
+ */
+function spendIncludingPaymentsIn(
+  invoices: FinanceStore["invoices"],
+  transactions: FinanceStore["bankTransactions"],
+  accounts: FinanceStore["accounts"],
+  ym: string,
+  accountName: string,
+) {
+  const wanted = accountName.trim().toLowerCase();
+  const rows = spendOnAccountIn(invoices, accounts, ym, accountName);
+  const byId = new Map(rows.map((row) => [row.accountId, row]));
+
+  for (const txn of transactions) {
+    if (!txn.date.startsWith(ym) || txn.amount >= 0 || !txn.accountId) continue;
+
+    const account = accounts.find((a) => a.id === txn.accountId);
+
+    if (
+      !account ||
+      account.type !== "expense" ||
+      !account.name.toLowerCase().includes(wanted)
+    ) {
+      continue;
+    }
+
+    let row = byId.get(account.id);
+
+    if (!row) {
+      row = {
+        accountId: account.id,
+        name: account.name,
+        total: new Map(),
+        lines: 0,
+      };
+      byId.set(account.id, row);
+    }
+
+    row.total.set(
+      txn.currency,
+      (row.total.get(txn.currency) ?? 0) + Math.abs(txn.amount),
+    );
+    row.lines += 1;
+  }
+
+  return [...byId.values()];
+}
+
 
 // ---------------------------------------------------------------------------
 // HR
@@ -322,67 +386,193 @@ const FINANCE_RULES: Rule<FinCtx>[] = [
         cited: ctx.cited,
       };
     },
-  },
-  {
-    pattern: /^(?:who owes us(?: money)?|overdue invoices|what is overdue|what's overdue|overdue receivables|which invoices are overdue)$/,
-    answer: (_m, ctx) => {
-      if (!ctx.fin.invoices.length) {
-        return { answer: `No invoices are on file from ${ctx.sourceLabel}, so there is nothing to call overdue.`, figures: [], cited: ctx.cited };
-      }
-      const { today } = periodsOf(ctx.now);
-      const { invoices, total, noDueDate } = overdueReceivables(ctx.fin.invoices, today);
-      const names = new Map(ctx.fin.parties.map((p) => [p.id, p.name]));
-      const noDue = noDueDate ? ` ${plural(noDueDate, "open invoice has", "open invoices have")} no due date on file and ${noDueDate === 1 ? "is" : "are"} not counted.` : "";
-      if (!invoices.length) {
-        return { answer: `Nothing is overdue today, by ${cite(ctx)}.${noDue}`, figures: [{ label: "Overdue invoices", value: "0" }], cited: ctx.cited };
-      }
-      const shown = invoices.slice(0, 10);
+},{
+  pattern: /^who owes us(?: money)?$/,
+  answer: (_m, ctx) => {
+    if (!ctx.fin.invoices.length) {
       return {
-        answer: `${plural(invoices.length, "invoice is", "invoices are")} overdue, ${moneyList(total)} outstanding${notConverted(total)}: ${shown.map((inv) => `${names.get(inv.partyId) ?? "customer not on file"} ${fmtMoney(inv.outstanding, inv.currency)} due ${fmtDate(inv.dueDate)}`).join("; ")}${invoices.length > shown.length ? "; and more" : ""}. By ${cite(ctx)}.${noDue}`,
-        figures: [...moneyFigures("Overdue outstanding", total), { label: "Overdue invoices", value: String(invoices.length) }],
+        answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no receivables figure to give.`,
+        figures: [],
         cited: ctx.cited,
       };
-    },
+    }
+
+    // Fetch all customers so the total is not limited to the first 10.
+    const owing = topCustomersByOutstanding(
+      ctx.fin.invoices,
+      ctx.fin.parties,
+      Number.MAX_SAFE_INTEGER,
+    );
+
+    if (!owing.length) {
+      return {
+        answer: `No customers have outstanding sales invoices, by ${cite(ctx)}.`,
+        figures: [{ label: "Outstanding receivables", value: "0" }],
+        cited: ctx.cited,
+      };
+    }
+
+    const total: Money = new Map();
+
+    for (const customer of owing) {
+      for (const [currency, amount] of customer.outstanding) {
+        total.set(currency, (total.get(currency) ?? 0) + amount);
+      }
+    }
+
+    const shown = owing.slice(0, 10);
+
+    return {
+      answer: `Customers with money outstanding: ${shown
+        .map((c) => `${c.name} ${moneyList(c.outstanding)}`)
+        .join("; ")}${owing.length > shown.length ? "; and more" : ""}. Total outstanding: ${moneyList(total)}. By ${cite(ctx)}.`,
+      figures: [
+        ...moneyFigures("Total outstanding", total),
+        { label: "Customers owing money", value: String(owing.length) },
+      ],
+      cited: ctx.cited,
+    };
   },
+},
+{
+  pattern: /^(?:(?:show|list|find)\s+)?(?:overdue invoices|what is overdue|what's overdue|overdue receivables|which invoices are overdue)$/,
+  answer: (_m, ctx) => {
+    if (!ctx.fin.invoices.length) {
+      return {
+        answer: `No invoices are on file from ${ctx.sourceLabel}, so there is nothing to call overdue.`,
+        figures: [],
+        cited: ctx.cited,
+      };
+    }
+
+    const { today } = periodsOf(ctx.now);
+    const { invoices, total, noDueDate } = overdueReceivables(
+      ctx.fin.invoices,
+      today,
+    );
+
+    const names = new Map(ctx.fin.parties.map((p) => [p.id, p.name]));
+   const noDue = noDueDate
+  ? ` ${noDueDate} open invoice${noDueDate === 1 ? "" : "s"} ${noDueDate === 1 ? "has" : "have"} no due date on file and ${noDueDate === 1 ? "is" : "are"} not counted.`
+  : "";
+
+    if (!invoices.length) {
+      return {
+        answer: `Nothing is overdue today, by ${cite(ctx)}.${noDue}`,
+        figures: [{ label: "Overdue invoices", value: "0" }],
+        cited: ctx.cited,
+      };
+    }
+
+    const shown = invoices.slice(0, 10);
+
+    return {
+      answer: `${plural(invoices.length, "invoice is", "invoices are")} overdue, ${moneyList(total)} outstanding: ${shown
+        .map((inv) => `${names.get(inv.partyId) ?? "customer not on file"} ${fmtMoney(inv.outstanding, inv.currency)} due ${fmtDate(inv.dueDate)}`)
+        .join("; ")}${invoices.length > shown.length ? "; and more" : ""}. By ${cite(ctx)}.${noDue}`,
+      figures: [
+        ...moneyFigures("Overdue outstanding", total),
+        { label: "Overdue invoices", value: String(invoices.length) },
+      ],
+      cited: ctx.cited,
+    };
+  },
+},
+
   {
     pattern: new RegExp(String.raw`^(?:what did we spend on|how much did we spend on|spend on|spending on) (.+?)\s+${MONTH_PHRASE}$`),
     answer: (m, ctx) => {
       const ym = resolveMonth(m[2], ctx.now);
       if (!ym) return { answer: CANNOT_ANSWER, figures: [], cited: ctx.cited };
-      if (!ctx.fin.invoices.length) {
-        return { answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no spend figure for ${monthLabel(ym)}.`, figures: [], cited: ctx.cited };
-      }
-      const rows = spendOnAccountIn(ctx.fin.invoices, ctx.fin.accounts, ym, m[1]);
+      if (!ctx.fin.invoices.length && !ctx.fin.bankTransactions.length) {
+  return {
+    answer: `No invoices or bank transactions are on file from ${ctx.sourceLabel}, so there is no spend figure for ${monthLabel(ym)}.`,
+    figures: [],
+    cited: ctx.cited,
+  };
+}
+
+const rows = spendIncludingPaymentsIn(
+  ctx.fin.invoices,
+  ctx.fin.bankTransactions,
+  ctx.fin.accounts,
+  ym,
+  m[1],
+);
       if (!rows.length) {
-        return { answer: `No purchase invoice lines in ${monthLabel(ym)} are posted to an account called "${m[1].trim()}", by ${cite(ctx)}.`, figures: [], cited: ctx.cited };
+        return {
+          answer: `No purchase invoice lines or direct expense payments in ${monthLabel(ym)} are posted to an account called "${m[1].trim()}", by ${cite(ctx)}.`,
+          figures: [],
+          cited: ctx.cited,
+        };
       }
       const total: Money = new Map();
-      for (const r of rows) for (const [ccy, v] of r.total) total.set(ccy, (total.get(ccy) ?? 0) + v);
-      const lines = rows.reduce((n, r) => n + r.lines, 0);
+      for (const r of rows) {
+        for (const [ccy, v] of r.total) {
+          total.set(ccy, (total.get(ccy) ?? 0) + v);
+        }
+      }
+      const entries = rows.reduce((n, r) => n + r.lines, 0);
       return {
-        answer: `${moneyList(total)} was spent on ${rows.map((r) => r.name).join(", ")} in ${monthLabel(ym)}, from ${plural(lines, "purchase invoice line")}${notConverted(total)}. By ${cite(ctx)}.`,
+        answer: `${moneyList(total)} was spent on ${rows.map((r) => r.name).join(", ")} in ${monthLabel(ym)}, from ${`${entries} expense ${entries === 1 ? "entry" : "entries"}`} (purchase invoice lines and direct payments)${notConverted(total)}. By ${cite(ctx)}.`,
         figures: rows.flatMap((r) => moneyFigures(r.name, r.total)),
         cited: ctx.cited,
       };
     },
   },
-  {
-    pattern: /^(?:(?:who are )?(?:our )?biggest customers|top customers|largest customers|(?:who are )?(?:our )?top (?:five|5) customers)$/,
-    answer: (_m, ctx) => {
-      if (!ctx.fin.invoices.length) {
-        return { answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no customer ranking to give.`, figures: [], cited: ctx.cited };
-      }
-      const top = biggestCustomers(ctx.fin.invoices, ctx.fin.parties, 5);
-      if (!top.length) return { answer: `No sales invoices are on file, by ${cite(ctx)}.`, figures: [], cited: ctx.cited };
-      const owing = topCustomersByOutstanding(ctx.fin.invoices, ctx.fin.parties, 5);
-      const owingNote = owing.length ? ` Most outstanding: ${owing.map((c) => `${c.name} ${moneyList(c.outstanding)}`).join("; ")}.` : "";
+{
+  pattern: /^(?:(?:(?:who are )?(?:our )?(?:biggest|largest) customers)|top customers|(?:who are )?(?:our )?top (five|5|three|3) customers|show (?:the )?top (five|5|three|3) customers)$/,
+  answer: (m, ctx) => {
+    if (!ctx.fin.invoices.length) {
       return {
-        answer: `By sales invoiced on file: ${top.map((c, i) => `${i + 1}. ${c.name} ${moneyList(c.invoiced)}`).join("; ")}. By ${cite(ctx)}.${owingNote}`,
-        figures: top.flatMap((c) => moneyFigures(c.name, c.invoiced)),
+        answer: `No invoices are on file from ${ctx.sourceLabel}, so there is no customer ranking to give.`,
+        figures: [],
         cited: ctx.cited,
       };
-    },
+    }
+
+    const requested = m[1] ?? m[2];
+    const limit = requested
+      ? Number(requested === "five" ? 5 : requested === "three" ? 3 : requested)
+      : 5;
+
+    const top = biggestCustomers(ctx.fin.invoices, ctx.fin.parties, limit);
+
+    if (!top.length) {
+      return {
+        answer: `No sales invoices are on file, by ${cite(ctx)}.`,
+        figures: [],
+        cited: ctx.cited,
+      };
+    }
+
+    const owing = topCustomersByOutstanding(
+      ctx.fin.invoices,
+      ctx.fin.parties,
+      limit,
+    );
+
+    const owingNote = owing.length
+      ? ` Most outstanding: ${owing.map((c) => `${c.name} ${moneyList(c.outstanding)}`).join("; ")}.`
+      : "";
+
+    return {
+      answer: `By sales invoiced on file: ${top
+        .map((c, i) => `${i + 1}. ${c.name} ${moneyList(c.invoiced)}`)
+        .join("; ")}. By ${cite(ctx)}.${owingNote}`,
+      figures: top.flatMap((c) => moneyFigures(c.name, c.invoiced)),
+      cited: ctx.cited,
+    };
   },
+},
+{
+  pattern: /^(?:how much did we spend on|spend on|spending on) (.+)$/,
+  answer: (m, ctx) => ({
+    answer: `Please specify a time period for "${m[1]}". For example: "How much did we spend on ${m[1]} last month?"`,
+    figures: [],
+    cited: ctx.cited,
+  }),
+},
 ];
 
 export type { HrStore };

@@ -144,7 +144,7 @@ describe("answerBrief, finance", () => {
 
   it("answers invoiced last month net of void, who is overdue, spend by account and biggest customers", () => {
     expect(answerBrief("what did we invoice last month", financeStore, NOW).answer).toContain("$20,000 was invoiced in September 2026 across 2 sales invoices");
-    const overdue = answerBrief("who owes us money", financeStore, NOW);
+    const overdue = answerBrief("which invoices are overdue", financeStore, NOW);
     expect(overdue.answer).toContain("1 invoice is overdue, $8,000 outstanding");
     expect(overdue.answer).toContain("Northwind Traders $8,000 due 2 Oct 2026");
     expect(overdue.answer).toContain("1 open invoice has no due date on file");

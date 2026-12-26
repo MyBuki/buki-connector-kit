@@ -61,13 +61,13 @@ export const emptyFinance = (): FinanceStore => ({
   bankTransactions: [],
 });
 export const emptyStore = (): Store => ({ hr: emptyHr(), finance: emptyFinance(), runs: [] });
-
+//explain this line....
 const list = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 
 export async function readStore(): Promise<Store> {
   let text: string;
   try {
-    text = await readFile(STORE_PATH, "utf8");
+    text = await readFile(STORE_PATH, "utf8");// why is readfile() is async
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return emptyStore();
     throw err;
@@ -95,5 +95,5 @@ export async function writeStore(store: Store): Promise<void> {
   const tmp = `${STORE_PATH}.${process.pid}.tmp`;
   const trimmed: Store = { ...store, runs: store.runs.slice(0, RUNS_KEPT) };
   await writeFile(tmp, JSON.stringify(trimmed, null, 2) + "\n", "utf8");
-  await rename(tmp, STORE_PATH);
+    await rename(tmp, STORE_PATH);
 }
